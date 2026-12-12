@@ -1,6 +1,7 @@
 
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, PermissionsAndroid, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
+import * as FileSystem from 'expo-file-system/legacy';
 import { router } from 'expo-router';
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder, useAudioRecorderState } from 'expo-audio';
 import { BrandHeader } from '../components/BrandHeader';
@@ -10,130 +11,165 @@ import { saveRecording } from '../lib/store';
 // Rotate well before a single segment can approach the transcription upload limit.
 // To the user this remains one continuous recording.
 const SEGMENT_MS = 8 * 60 * 1000;
-const recorderOptions = { ...RecordingPresets.HIGH_QUALITY, directory: 'document' as const };
+const recorderOptions = RecordingPresets.HIGH_QUALITY;
 const WAVE_BASE = [20, 34, 48, 29, 58, 38, 66, 42, 25, 52, 35, 61, 30, 47, 24, 55, 36, 46];
 
 export default function Home() {
-  const recorder = useAudioRecorder(recorderOptions);
+  const onNativeFinish = useRef<(url: string) => void>(() => {});
+  const recorder = useAudioRecorder(recorderOptions, (status) => {
+    if (status.isFinished && status.url) onNativeFinish.current(status.url);
+  });
   const state = useAudioRecorderState(recorder, 250);
   const [active, setActive] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [interrupted, setInterrupted] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [busy, setBusy] = useState(false);
-  const startedAt = useRef(0);
-  const pauseStarted = useRef(0);
-  const pausedTotal = useRef(0);
-  const rotating = useRef(false);
+  const [appState, setAppState] = useState(AppState.currentState);
+  const working = useRef(false);
   const segmentsRef = useRef<string[]>([]);
+  const session = useRef({ startedAt: 0, durationMs: 0, segmentDurationMs: 0, finished: false });
 
   useEffect(() => {
-    (async () => {
-      const p = await AudioModule.requestRecordingPermissionsAsync();
-      if (!p.granted) {
-        Alert.alert('Microphone permission needed', 'Notz needs microphone access to record.');
-        return;
+    const subscription = AppState.addEventListener('change', setAppState);
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    if (active && state.canRecord && !session.current.finished) {
+      session.current.segmentDurationMs = state.durationMillis;
+      setElapsed(session.current.durationMs + state.durationMillis);
+    }
+  }, [active, state.canRecord, state.durationMillis]);
+
+  useEffect(() => {
+    // Android requires the app to be visible to start a microphone service.
+    // Keep the current audio file open while the phone is locked.
+    if (active && !paused && appState === 'active' && state.durationMillis >= SEGMENT_MS) {
+      void rotateSegment();
+    }
+  }, [active, paused, appState, state.durationMillis]);
+
+  async function rotateSegment() {
+    if (working.current || session.current.finished || AppState.currentState !== 'active') return;
+    working.current = true;
+    setBusy(true);
+    try {
+      const { durationMillis, isRecording } = recorder.getStatus();
+      if (!isRecording || durationMillis < SEGMENT_MS) return;
+      await recorder.stop();
+      if (recorder.uri) segmentsRef.current.push(recorder.uri);
+      session.current.durationMs += durationMillis;
+      session.current.segmentDurationMs = 0;
+      await recorder.prepareToRecordAsync(recorderOptions);
+      recorder.record();
+    } catch (e: any) {
+      session.current.finished = true;
+      setInterrupted(true);
+      Alert.alert('Recording interrupted', 'Tap Stop & Save to keep the audio already captured.' + (e?.message ? ` ${e.message}` : ''));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function start() {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    try {
+      const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (!permission.granted) throw new Error('NOTZ needs microphone access to record.');
+      if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+        const notifications = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
+        if (!await PermissionsAndroid.check(notifications)) {
+          await PermissionsAndroid.request(notifications);
+        }
       }
       await setAudioModeAsync({
         allowsRecording: true,
         playsInSilentMode: true,
         shouldPlayInBackground: true,
+        allowsBackgroundRecording: true,
       });
-    })().catch((e) => Alert.alert('Audio setup', e?.message || 'Could not configure audio.'));
-  }, []);
-
-  useEffect(() => {
-    if (!active || paused) return;
-    const timer = setInterval(() => {
-      setElapsed(Date.now() - startedAt.current - pausedTotal.current);
-    }, 250);
-    return () => clearInterval(timer);
-  }, [active, paused]);
-
-  useEffect(() => {
-    if (active && !paused && state.durationMillis >= SEGMENT_MS && !rotating.current) {
-      void rotateSegment();
-    }
-  }, [active, paused, state.durationMillis]);
-
-  async function rotateSegment() {
-    rotating.current = true;
-    try {
-      await recorder.stop();
-      if (recorder.uri && !segmentsRef.current.includes(recorder.uri)) {
-        segmentsRef.current = [...segmentsRef.current, recorder.uri];
-      }
       await recorder.prepareToRecordAsync(recorderOptions);
       recorder.record();
-    } catch (e: any) {
-      Alert.alert('Recording issue', e?.message || 'Could not continue the recording.');
-    } finally {
-      rotating.current = false;
-    }
-  }
-
-  async function start() {
-    try {
       segmentsRef.current = [];
+      session.current = { startedAt: Date.now(), durationMs: 0, segmentDurationMs: 0, finished: false };
+      setInterrupted(false);
       setElapsed(0);
-      pausedTotal.current = 0;
-      startedAt.current = Date.now();
-      await recorder.prepareToRecordAsync(recorderOptions);
-      recorder.record();
-      setActive(true);
       setPaused(false);
+      setActive(true);
     } catch (e: any) {
       Alert.alert('Could not start recording', e?.message || 'Unknown recording error.');
+    } finally {
+      working.current = false;
+      setBusy(false);
     }
   }
 
   function togglePause() {
-    if (!active) return;
-    if (paused) {
-      pausedTotal.current += Date.now() - pauseStarted.current;
-      recorder.record();
-      setPaused(false);
-    } else {
-      pauseStarted.current = Date.now();
-      recorder.pause();
-      setPaused(true);
-    }
+    if (working.current || session.current.finished) return;
+    if (paused) recorder.record();
+    else recorder.pause();
+    setPaused(!paused);
   }
 
+  // A tap on the Android recording notification's Stop action finalizes
+  // the native file before JavaScript receives the completion event.
+  onNativeFinish.current = (url) => {
+    const current = session.current;
+    if (!active || working.current || current.finished || url !== recorder.uri) return;
+    current.durationMs += current.segmentDurationMs;
+    setInterrupted(true);
+    segmentsRef.current.push(url);
+    current.finished = true;
+    void stop();
+  };
+
   async function stop() {
-    if (busy) return;
+    if (working.current) return;
+    working.current = true;
     setBusy(true);
+    const current = session.current;
     try {
-      let finalElapsed = elapsed;
-      if (paused) {
-        pausedTotal.current += Date.now() - pauseStarted.current;
-        finalElapsed = Date.now() - startedAt.current - pausedTotal.current;
-      } else {
-        finalElapsed = Date.now() - startedAt.current - pausedTotal.current;
+      if (!current.finished) {
+        const { durationMillis } = recorder.getStatus();
+        await recorder.stop();
+        if (recorder.uri) segmentsRef.current.push(recorder.uri);
+        current.durationMs += durationMillis;
+        current.finished = true;
       }
+      if (!segmentsRef.current.length) throw new Error('No audio file was created.');
 
-      await recorder.stop();
-      const all = [...segmentsRef.current];
-      if (recorder.uri && !all.includes(recorder.uri)) all.push(recorder.uri);
-      if (!all.length) throw new Error('No audio file was created.');
-
-      const id = `rec_${Date.now()}`;
-      const item = {
+      const id = `rec_${current.startedAt}`;
+      const createdAt = new Date(current.startedAt);
+      const directory = `${FileSystem.documentDirectory}notz-audio/`;
+      await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
+      for (let index = 0; index < segmentsRef.current.length; index += 1) {
+        const uri = segmentsRef.current[index];
+        const destination = `${directory}${id}-${index + 1}.m4a`;
+        if (uri === destination) continue;
+        await FileSystem.moveAsync({ from: uri, to: destination });
+        segmentsRef.current[index] = destination;
+      }
+      await saveRecording({
         id,
-        title: `Recording ${new Date().toLocaleString()}`,
-        createdAt: new Date().toISOString(),
-        durationMs: Math.max(0, finalElapsed),
-        segmentUris: all,
-        status: 'recorded' as const,
-      };
-      await saveRecording(item);
+        title: `Recording ${createdAt.toLocaleString()}`,
+        createdAt: createdAt.toISOString(),
+        durationMs: current.durationMs,
+        segmentUris: [...segmentsRef.current],
+        status: 'recorded',
+      });
       setActive(false);
       setPaused(false);
       segmentsRef.current = [];
-      setElapsed(item.durationMs);
-      router.push(`/recording/${id}`);
+      setElapsed(current.durationMs);
+      if (AppState.currentState === 'active') router.push(`/recording/${id}`);
     } catch (e: any) {
       Alert.alert('Could not save recording', e?.message || 'Unknown save error.');
     } finally {
+      working.current = false;
       setBusy(false);
     }
   }
@@ -149,19 +185,21 @@ export default function Home() {
 
         <View style={s.recordCard}>
           <View style={s.statusRow}>
-            <View style={[s.statusDot, active && !paused && s.statusDotLive]} />
-            <Text style={s.label}>{active ? (paused ? 'PAUSED' : 'RECORDING') : 'READY TO RECORD'}</Text>
+            <View style={[s.statusDot, active && !paused && !interrupted && s.statusDotLive]} />
+            <Text style={s.label}>{active ? (interrupted ? 'STOPPED' : paused ? 'PAUSED' : 'RECORDING') : 'READY TO RECORD'}</Text>
           </View>
           <Text style={s.timer}>{time}</Text>
           <Text style={s.hint}>
-            {active
-              ? 'Keep going. Long sessions are protected automatically while you record.'
+            {interrupted && active
+              ? 'Save the audio already captured.'
+              : active
+              ? 'Recording continues when the screen locks or you switch apps.'
               : 'Record until you press Stop. There is no 10-minute recording limit.'}
           </Text>
 
           <View style={s.wave} accessibilityLabel="Recording waveform">
             {WAVE_BASE.map((base, index) => {
-              const moving = active && !paused;
+              const moving = active && !paused && !interrupted;
               const bump = moving ? ((index + pulse) % 4) * 5 : 0;
               const height = moving ? Math.min(72, base + bump) : 4;
               return <View key={index} style={[s.waveBar, { height }]} />;
@@ -179,7 +217,7 @@ export default function Home() {
           </Pressable>
           <Text style={s.recordCaption}>{active ? (busy ? 'SAVING…' : 'STOP & SAVE') : 'NEW RECORDING'}</Text>
 
-          {active ? (
+          {active && !interrupted ? (
             <Pressable style={s.pauseButton} onPress={togglePause} disabled={busy}>
               <Text style={s.pauseText}>{paused ? 'RESUME RECORDING' : 'PAUSE RECORDING'}</Text>
             </Pressable>
