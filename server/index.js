@@ -17,6 +17,12 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const app = express();
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+// Migrate retired defaults even when an older Render environment overrides them.
+const configuredNotesModel = process.env.NOTES_MODEL?.trim();
+const notesModel = !configuredNotesModel || ['gpt-5-mini', 'gpt-5-mini-2025-08-07'].includes(configuredNotesModel)
+  ? 'gpt-6.1-terra'
+  : configuredNotesModel;
+
 function audioExtension(file) {
   const original = path.extname(file.originalname || '').toLowerCase();
   if (['.m4a', '.mp3', '.wav', '.webm', '.mp4', '.mpeg', '.mpga', '.ogg', '.flac'].includes(original)) return original;
@@ -350,7 +356,7 @@ async function processOrganizationJob(job) {
   try {
     job.status = 'organizing';
     const response = await withRetry(() => openai.responses.create({
-      model: process.env.NOTES_MODEL || 'gpt-5-mini',
+      model: notesModel,
       input: [
         {
           role: 'system',
@@ -453,7 +459,7 @@ app.post('/study-notes', async (req, res) => {
     const title = String(req.body?.title || 'Untitled');
     if (!transcript) return res.status(400).send('Transcript required');
     const response = await withRetry(() => openai.responses.create({
-      model: process.env.NOTES_MODEL || 'gpt-5-mini',
+      model: notesModel,
       input: [
         { role: 'system', content: 'Turn the supplied transcript into accurate, useful study notes. Never invent facts. Return ONLY JSON with: title, mainTheme, keyPoints, references, illustrations, application, reviewQuestions, summary.' },
         { role: 'user', content: `Title: ${title}\n\nTranscript:\n${transcript}` },
