@@ -39,7 +39,7 @@ Server environment:
 ```env
 OPENAI_API_KEY=your_key_here
 PORT=8787
-NOTES_MODEL=gpt-5-mini
+NOTES_MODEL=gpt-6.1-terra
 # GOOGLE_TRANSLATE_API_KEY is optional for now
 ```
 
